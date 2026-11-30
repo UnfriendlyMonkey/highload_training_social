@@ -118,6 +118,13 @@ func (r *SocialRepo) CreatePost(ctx context.Context, author uuid.UUID, text stri
 	if err = enqueueFollowerRebuilds(ctx, tx, author); err != nil {
 		return uuid.Nil, err
 	}
+	// Capture the original post even if it is later updated or deleted.
+	if _, err = tx.ExecContext(ctx, `INSERT INTO outbox_events (event_type, payload)
+		SELECT 'post.created', jsonb_build_object(
+			'post_id', id, 'author_id', author_id, 'text', text, 'created_at', created_at)
+		FROM posts WHERE id = $1`, id); err != nil {
+		return uuid.Nil, err
+	}
 	if err = tx.Commit(); err != nil {
 		return uuid.Nil, err
 	}

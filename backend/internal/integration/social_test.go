@@ -52,7 +52,7 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, file := range []string{"init/init.sql", "0004_friends_posts_feed.sql"} {
+	for _, file := range []string{"init/init.sql", "0004_friends_posts_feed.sql", "0006_post_created_outbox.sql"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", "..", "database", "migrations", file))
 		if err != nil {
 			t.Fatal(err)
@@ -134,7 +134,41 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	if err := json.NewDecoder(bytes.NewBufferString(body)).Decode(&postID); err != nil {
 		t.Fatal(err)
 	}
+	var eventType string
+	var eventPayload []byte
+	var publishedAt sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT event_type, payload, published_at FROM outbox_events`).Scan(&eventType, &eventPayload, &publishedAt); err != nil {
+		t.Fatal(err)
+	}
+	var event struct {
+		PostID    string `json:"post_id"`
+		AuthorID  string `json:"author_id"`
+		Text      string `json:"text"`
+		CreatedAt string `json:"created_at"`
+	}
+	if err := json.Unmarshal(eventPayload, &event); err != nil {
+		t.Fatal(err)
+	}
+	if eventType != "post.created" || event.PostID != postID || event.AuthorID != bob.String() || event.Text != "hello" || event.CreatedAt == "" || publishedAt.Valid {
+		t.Fatalf("unexpected outbox event: type=%q payload=%s published=%v", eventType, eventPayload, publishedAt)
+	}
 	revision(alice, 2)
+	// Reject an outbox write after the post and rebuild have been inserted.
+	if _, err := db.ExecContext(ctx, `ALTER TABLE outbox_events ADD CONSTRAINT reject_new_events CHECK (false) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	request("POST", "/post/create", bobToken.String(), `{"text":"must roll back"}`, 500)
+	var postCount, eventCount int
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM posts), (SELECT count(*) FROM outbox_events)`).Scan(&postCount, &eventCount); err != nil {
+		t.Fatal(err)
+	}
+	if postCount != 1 || eventCount != 1 {
+		t.Fatalf("after failed outbox write: posts=%d events=%d, want 1 each", postCount, eventCount)
+	}
+	revision(alice, 2)
+	if _, err := db.ExecContext(ctx, `ALTER TABLE outbox_events DROP CONSTRAINT reject_new_events`); err != nil {
+		t.Fatal(err)
+	}
 	got := request("GET", "/post/get/"+postID, "", "", 200)
 	var post struct {
 		ID     string `json:"id"`
