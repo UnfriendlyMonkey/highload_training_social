@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"net/url"
@@ -14,9 +15,12 @@ import (
 	"testing"
 
 	"github.com/UnfriendlyMonkey/hsn/internal/api/http/resource"
+	"github.com/UnfriendlyMonkey/hsn/internal/broker"
+	"github.com/UnfriendlyMonkey/hsn/internal/outbox"
 	"github.com/UnfriendlyMonkey/hsn/internal/service"
 	"github.com/UnfriendlyMonkey/hsn/internal/storage/postgres"
 	"github.com/google/uuid"
+	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 // The test creates and drops an isolated schema; existing application data is untouched.
@@ -152,6 +156,57 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	if eventType != "post.created" || event.PostID != postID || event.AuthorID != bob.String() || event.Text != "hello" || event.CreatedAt == "" || publishedAt.Valid {
 		t.Fatalf("unexpected outbox event: type=%q payload=%s published=%v", eventType, eventPayload, publishedAt)
 	}
+	outboxRepo := postgres.NewOutboxRepo(cluster)
+	var firstAttempt outbox.Event
+	processed, err := outboxRepo.PublishNext(ctx, func(_ context.Context, e outbox.Event) error {
+		firstAttempt = e
+		return errors.New("broker unavailable")
+	})
+	if err == nil || processed {
+		t.Fatalf("failed publication: processed=%v err=%v", processed, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT published_at FROM outbox_events WHERE id = $1`, firstAttempt.ID).Scan(&publishedAt); err != nil || publishedAt.Valid {
+		t.Fatalf("failed event should remain pending: published=%v err=%v", publishedAt, err)
+	}
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := outboxRepo.PublishNext(ctx, func(context.Context, outbox.Event) error {
+			close(locked)
+			<-release
+			return errors.New("simulated failure")
+		})
+		done <- err
+	}()
+	<-locked
+	processed, err = outboxRepo.PublishNext(ctx, func(context.Context, outbox.Event) error {
+		t.Error("another publisher selected a locked event")
+		return nil
+	})
+	close(release)
+	if lockErr := <-done; lockErr == nil {
+		t.Error("expected simulated failure")
+	}
+	if err != nil || processed {
+		t.Fatalf("locked event: processed=%v err=%v", processed, err)
+	}
+	processed, err = outboxRepo.PublishNext(ctx, func(_ context.Context, e outbox.Event) error {
+		if e.ID != firstAttempt.ID || e.Type != eventType || !bytes.Equal(e.Payload, eventPayload) {
+			t.Errorf("retry changed event: %+v", e)
+		}
+		return nil
+	})
+	if err != nil || !processed {
+		t.Fatalf("retry: processed=%v err=%v", processed, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT published_at FROM outbox_events WHERE id = $1`, firstAttempt.ID).Scan(&publishedAt); err != nil || !publishedAt.Valid {
+		t.Fatalf("confirmed event should be marked published: published=%v err=%v", publishedAt, err)
+	}
+	processed, err = outboxRepo.PublishNext(ctx, func(context.Context, outbox.Event) error { t.Error("published event selected again"); return nil })
+	if err != nil || processed {
+		t.Fatalf("empty outbox: processed=%v err=%v", processed, err)
+	}
 	revision(alice, 2)
 	// Reject an outbox write after the post and rebuild have been inserted.
 	if _, err := db.ExecContext(ctx, `ALTER TABLE outbox_events ADD CONSTRAINT reject_new_events CHECK (false) NOT VALID`); err != nil {
@@ -203,6 +258,41 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	revision(alice, 5)
 	request("POST", "/post/create", bobToken.String(), `{"text":"after removal"}`, 200)
 	revision(alice, 5)
+	// This URL must point to an isolated broker: the test consumes feed.jobs.
+	if amqpURL := os.Getenv("TEST_OUTBOX_E2E_AMQP_URL"); amqpURL != "" {
+		processed, err := outboxRepo.PublishNext(ctx, broker.NewPublisher(amqpURL).Publish)
+		if err != nil || !processed {
+			t.Fatalf("publish to RabbitMQ: processed=%v err=%v", processed, err)
+		}
+		conn, err := amqp.Dial(amqpURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		ch, err := conn.Channel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ch.Close()
+		message, ok, err := ch.Get(broker.JobsQueue, false)
+		if err != nil || !ok {
+			t.Fatalf("get published event: ok=%v err=%v", ok, err)
+		}
+		var payload struct {
+			Text     string `json:"text"`
+			AuthorID string `json:"author_id"`
+		}
+		if err := json.Unmarshal(message.Body, &payload); err != nil || payload.Text != "after removal" || payload.AuthorID != bob.String() {
+			t.Fatalf("unexpected published payload: %s, err=%v", message.Body, err)
+		}
+		if err := message.Ack(false); err != nil {
+			t.Fatal(err)
+		}
+		var published bool
+		if err := db.QueryRowContext(ctx, `SELECT published_at IS NOT NULL FROM outbox_events WHERE id = $1`, message.MessageId).Scan(&published); err != nil || !published {
+			t.Fatalf("published event not marked: published=%v err=%v", published, err)
+		}
+	}
 
 	request("POST", "/dialog/"+bob.String()+"/send", "", `{"text":"unauthorized"}`, 401)
 	request("POST", "/dialog/"+bob.String()+"/send", aliceToken.String(), `{}`, 400)

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/UnfriendlyMonkey/hsn/internal/broker"
 	"github.com/UnfriendlyMonkey/hsn/internal/cache"
 	"github.com/UnfriendlyMonkey/hsn/internal/config"
+	"github.com/UnfriendlyMonkey/hsn/internal/outbox"
 	"github.com/UnfriendlyMonkey/hsn/internal/service"
 	"github.com/UnfriendlyMonkey/hsn/internal/storage/postgres"
 )
@@ -72,11 +74,18 @@ func main() {
 	go feedSvc.RunRebuilder(workerCtx, func(err error) {
 		log.Printf("feed cache rebuild: %v", err)
 	})
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		outbox.NewWorker(postgres.NewOutboxRepo(cluster), broker.NewPublisher(cfg.AMQPURL)).Run(workerCtx, func(err error) {
+			log.Printf("outbox publisher: %v", err)
+		})
+	})
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
 	cancelWorker()
+	workers.Wait()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
