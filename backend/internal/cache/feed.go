@@ -14,7 +14,31 @@ import (
 
 const MaxFeedItems = 1000
 
+// Version 2 adds the post ID index. Version 1 caches lack that index and must
+// be rebuilt before they can be updated incrementally.
+const feedCacheVersion = "2"
+
 var ErrFeedNotReady = errors.New("feed cache is not ready")
+
+// addPostIfReadyScript atomically updates a ready feed and its post ID index.
+// KEYS: sorted feed, ready/version marker, post ID index.
+// ARGV: post ID, creation time in microseconds, post JSON, feed size limit,
+// expected cache version.
+const addPostIfReadyScript = `
+local feed, ready, posts = KEYS[1], KEYS[2], KEYS[3]
+local postID, createdAt, postJSON, limit, version = ARGV[1], ARGV[2], ARGV[3], tonumber(ARGV[4]), ARGV[5]
+if redis.call('GET', ready) ~= version then return 0 end
+local old = redis.call('HGET', posts, postID)
+if old then redis.call('ZREM', feed, old) end
+redis.call('ZADD', feed, createdAt, postJSON)
+redis.call('HSET', posts, postID, postJSON)
+local removed = redis.call('ZRANGE', feed, 0, -limit-1)
+for _, value in ipairs(removed) do
+  local item = cjson.decode(value)
+  redis.call('HDEL', posts, item.id)
+end
+redis.call('ZREMRANGEBYRANK', feed, 0, -limit-1)
+return 1`
 
 type FeedCache struct {
 	client redis.UniversalClient
@@ -34,6 +58,7 @@ func (c *FeedCache) Ping(ctx context.Context) error { return c.client.Ping(ctx).
 
 func feedKey(user uuid.UUID) string      { return "feed:" + user.String() }
 func feedReadyKey(user uuid.UUID) string { return feedKey(user) + ":ready" }
+func feedPostsKey(user uuid.UUID) string { return feedKey(user) + ":posts" }
 
 type cachedPost struct {
 	ID       string `json:"id"`
@@ -70,6 +95,7 @@ func (c *FeedCache) Rebuild(ctx context.Context, user uuid.UUID, posts []postgre
 	key := feedKey(user)
 	_, err := c.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.Del(ctx, key)
+		pipe.Del(ctx, feedPostsKey(user))
 		if len(posts) > 0 {
 			entries := make([]redis.Z, 0, len(posts))
 			for _, post := range posts {
@@ -80,21 +106,25 @@ func (c *FeedCache) Rebuild(ctx context.Context, user uuid.UUID, posts []postgre
 				// Redis scores are IEEE-754 doubles. A Unix microsecond timestamp
 				// is exact at present and matches PostgreSQL's timestamp precision.
 				entries = append(entries, redis.Z{Score: float64(post.CreatedAt.UnixMicro()), Member: string(encoded)})
+				pipe.HSet(ctx, feedPostsKey(user), post.ID.String(), string(encoded))
 			}
 			pipe.ZAdd(ctx, key, entries...)
 		}
-		pipe.Set(ctx, feedReadyKey(user), "1", 0)
+		pipe.Set(ctx, feedReadyKey(user), feedCacheVersion, 0)
 		return nil
 	})
 	return err
 }
 
 func (c *FeedCache) Get(ctx context.Context, user uuid.UUID, offset, limit int) ([]postgres.Post, error) {
-	ready, err := c.client.Exists(ctx, feedReadyKey(user)).Result()
+	ready, err := c.client.Get(ctx, feedReadyKey(user)).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrFeedNotReady
+	}
 	if err != nil {
 		return nil, err
 	}
-	if ready == 0 {
+	if ready != feedCacheVersion {
 		return nil, ErrFeedNotReady
 	}
 	values, err := c.client.ZRevRange(ctx, feedKey(user), int64(offset), int64(offset+limit-1)).Result()
@@ -114,4 +144,17 @@ func (c *FeedCache) Get(ctx context.Context, user uuid.UUID, offset, limit int) 
 		posts = append(posts, post)
 	}
 	return posts, nil
+}
+
+// AddIfReady updates an existing cache atomically. A missing or legacy cache
+// is left untouched and will be rebuilt on the next read.
+func (c *FeedCache) AddIfReady(ctx context.Context, user uuid.UUID, post postgres.Post) error {
+	encoded, err := json.Marshal(toCachedPost(post))
+	if err != nil {
+		return err
+	}
+	keys := []string{feedKey(user), feedReadyKey(user), feedPostsKey(user)}
+	return c.client.Eval(ctx, addPostIfReadyScript, keys,
+		post.ID.String(), post.CreatedAt.UnixMicro(), string(encoded), MaxFeedItems, feedCacheVersion,
+	).Err()
 }

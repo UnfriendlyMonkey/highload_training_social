@@ -71,27 +71,32 @@ func main() {
 	}()
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	defer cancelWorker()
-	go feedSvc.RunRebuilder(workerCtx, func(err error) {
-		log.Printf("feed cache rebuild: %v", err)
-	})
 	var workers sync.WaitGroup
+	workers.Go(func() {
+		feedSvc.RunRebuilder(workerCtx, func(err error) { log.Printf("feed cache rebuild: %v", err) })
+	})
 	workers.Go(func() {
 		outbox.NewWorker(postgres.NewOutboxRepo(cluster), broker.NewPublisher(cfg.AMQPURL)).Run(workerCtx, func(err error) {
 			log.Printf("outbox publisher: %v", err)
 		})
 	})
+	workers.Go(func() {
+		broker.RunConsumer(workerCtx, cfg.AMQPURL, feedSvc.MaterializePost, func(err error) { log.Printf("feed consumer: %v", err) })
+	})
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	cancelWorker()
-	workers.Wait()
-
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown: %v", err)
+		if err := srv.Close(); err != nil {
+			log.Printf("close server: %v", err)
+		}
 	}
+	cancelWorker()
+	workers.Wait()
 
 	log.Println("server stopped")
 }

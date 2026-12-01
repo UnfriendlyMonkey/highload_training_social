@@ -13,12 +13,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/UnfriendlyMonkey/hsn/internal/api/http/resource"
 	"github.com/UnfriendlyMonkey/hsn/internal/broker"
+	"github.com/UnfriendlyMonkey/hsn/internal/cache"
 	"github.com/UnfriendlyMonkey/hsn/internal/outbox"
 	"github.com/UnfriendlyMonkey/hsn/internal/service"
 	"github.com/UnfriendlyMonkey/hsn/internal/storage/postgres"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -207,8 +210,8 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	if err != nil || processed {
 		t.Fatalf("empty outbox: processed=%v err=%v", processed, err)
 	}
-	revision(alice, 2)
-	// Reject an outbox write after the post and rebuild have been inserted.
+	revision(alice, 1)
+	// Reject an outbox write after the post has been inserted.
 	if _, err := db.ExecContext(ctx, `ALTER TABLE outbox_events ADD CONSTRAINT reject_new_events CHECK (false) NOT VALID`); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +223,7 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	if postCount != 1 || eventCount != 1 {
 		t.Fatalf("after failed outbox write: posts=%d events=%d, want 1 each", postCount, eventCount)
 	}
-	revision(alice, 2)
+	revision(alice, 1)
 	if _, err := db.ExecContext(ctx, `ALTER TABLE outbox_events DROP CONSTRAINT reject_new_events`); err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +238,7 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	}
 	request("PUT", "/post/update", aliceToken.String(), fmt.Sprintf(`{"id":%q,"text":"wrong"}`, postID), 404)
 	request("PUT", "/post/delete/"+postID, aliceToken.String(), "", 404)
-	revision(alice, 2)
+	revision(alice, 1)
 	// A durable-invalidation enqueue failure must roll back the post mutation too.
 	if _, err := db.ExecContext(ctx, `UPDATE feed_rebuild_queue SET revision = 9223372036854775807 WHERE user_id = $1`, alice); err != nil {
 		t.Fatal(err)
@@ -245,19 +248,19 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT text FROM posts WHERE id = $1`, postID).Scan(&storedText); err != nil || storedText != "hello" {
 		t.Fatalf("post after failed queue update: %q, %v", storedText, err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE feed_rebuild_queue SET revision = 2 WHERE user_id = $1`, alice); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE feed_rebuild_queue SET revision = 1 WHERE user_id = $1`, alice); err != nil {
 		t.Fatal(err)
 	}
 	request("PUT", "/post/update", bobToken.String(), fmt.Sprintf(`{"id":%q,"text":"updated"}`, postID), 200)
-	revision(alice, 3)
+	revision(alice, 2)
 	request("PUT", "/post/delete/"+postID, bobToken.String(), "", 200)
-	revision(alice, 4)
+	revision(alice, 3)
 	request("GET", "/post/get/"+postID, "", "", 404)
 	request("PUT", "/friend/delete/"+bob.String(), aliceToken.String(), "", 200)
 	request("PUT", "/friend/delete/"+bob.String(), aliceToken.String(), "", 200)
-	revision(alice, 5)
+	revision(alice, 4)
 	request("POST", "/post/create", bobToken.String(), `{"text":"after removal"}`, 200)
-	revision(alice, 5)
+	revision(alice, 4)
 	// This URL must point to an isolated broker: the test consumes feed.jobs.
 	if amqpURL := os.Getenv("TEST_OUTBOX_E2E_AMQP_URL"); amqpURL != "" {
 		processed, err := outboxRepo.PublishNext(ctx, broker.NewPublisher(amqpURL).Publish)
@@ -327,6 +330,158 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	}
 	if len(second.Items) != 1 || second.Items[0].Text != "third" || second.NextCursor != nil {
 		t.Fatalf("unexpected second dialog page: %s", secondPage)
+	}
+	if amqpURL := os.Getenv("TEST_FEED_AMQP_URL"); amqpURL != "" {
+		redisURL := os.Getenv("TEST_FEED_REDIS_URL")
+		if redisURL == "" {
+			redis := miniredis.RunT(t)
+			redisURL = "redis://" + redis.Addr()
+		}
+		feedCache, err := cache.NewFeedCache(redisURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer feedCache.Close()
+		repo := postgres.NewSocialRepo(cluster)
+		feeds := service.NewFeedService(repo, feedCache)
+		if err := repo.SetFriend(ctx, alice, bob); err != nil {
+			t.Fatal(err)
+		}
+		if err := feeds.RebuildUser(ctx, alice); err != nil {
+			t.Fatal(err)
+		}
+		if err := feeds.RebuildUser(ctx, bob); err != nil {
+			t.Fatal(err)
+		}
+		newPost, err := repo.CreatePost(ctx, bob, "async post")
+		if err != nil {
+			t.Fatal(err)
+		}
+		workerCtx, cancel := context.WithCancel(ctx)
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			broker.RunConsumer(workerCtx, amqpURL, feeds.MaterializePost, func(err error) { t.Logf("consumer: %v", err) })
+		}()
+		defer func() { cancel(); <-stopped }()
+		publisher := broker.NewPublisher(amqpURL)
+		for {
+			processed, err := outboxRepo.PublishNext(ctx, publisher.Publish)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !processed {
+				break
+			}
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			posts, err := feedCache.Get(ctx, alice, 0, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(posts) > 0 && posts[0].ID == newPost {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("post not materialized: %+v", posts)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		posts, err := feedCache.Get(ctx, bob, 0, 10)
+		if err != nil || len(posts) != 0 {
+			t.Fatalf("non-follower feed: %+v, %v", posts, err)
+		}
+		payload := []byte(fmt.Sprintf(`{"post_id":%q,"author_id":%q}`, newPost, bob))
+		if err := feeds.MaterializePost(ctx, payload); err != nil {
+			t.Fatal(err)
+		}
+		posts, err = feedCache.Get(ctx, alice, 0, 10)
+		if err != nil || len(posts) != 2 {
+			t.Fatalf("duplicate delivery: %+v, %v", posts, err)
+		}
+		// Hold a rebuild's user lock with an old snapshot while an event arrives.
+		// The event must wait and apply after that snapshot is installed.
+		lockedFeed := make(chan []postgres.Post, 1)
+		releaseFeed := make(chan struct{})
+		rebuildDone := make(chan error, 1)
+		go func() {
+			rebuildDone <- repo.WithFeedLock(ctx, alice, func(tx *sql.Tx) error {
+				snapshot, err := repo.FeedPosts(ctx, tx, alice, cache.MaxFeedItems)
+				if err != nil {
+					close(lockedFeed)
+					return err
+				}
+				lockedFeed <- snapshot
+				<-releaseFeed
+				return feedCache.Rebuild(ctx, alice, snapshot)
+			})
+		}()
+		if _, ok := <-lockedFeed; !ok {
+			t.Fatal(<-rebuildDone)
+		}
+		racePost, err := repo.CreatePost(ctx, bob, "concurrent post")
+		if err != nil {
+			close(releaseFeed)
+			t.Fatal(err)
+		}
+		racePayload := []byte(fmt.Sprintf(`{"post_id":%q,"author_id":%q}`, racePost, bob))
+		materialized := make(chan error, 1)
+		go func() { materialized <- feeds.MaterializePost(ctx, racePayload) }()
+		select {
+		case err := <-materialized:
+			close(releaseFeed)
+			t.Fatalf("materialization bypassed rebuild lock: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(releaseFeed)
+		if err := <-rebuildDone; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-materialized; err != nil {
+			t.Fatal(err)
+		}
+		posts, err = feedCache.Get(ctx, alice, 0, 10)
+		if err != nil || len(posts) != 3 || posts[0].ID != racePost {
+			t.Fatalf("concurrent rebuild: %+v, %v", posts, err)
+		}
+		if err := repo.DeletePost(ctx, bob, racePost); err != nil {
+			t.Fatal(err)
+		}
+		if err := feeds.RebuildUser(ctx, alice); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.DeletePost(ctx, bob, newPost); err != nil {
+			t.Fatal(err)
+		}
+		if err := feeds.RebuildUser(ctx, alice); err != nil {
+			t.Fatal(err)
+		}
+		if err := feeds.MaterializePost(ctx, payload); err != nil {
+			t.Fatal(err)
+		}
+		posts, err = feedCache.Get(ctx, alice, 0, 10)
+		if err != nil || len(posts) != 1 {
+			t.Fatalf("deleted post restored: %+v, %v", posts, err)
+		}
+		remainingPost, err := repo.CreatePost(ctx, bob, "still exists")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.DeleteFriend(ctx, alice, bob); err != nil {
+			t.Fatal(err)
+		}
+		if err := feeds.RebuildUser(ctx, alice); err != nil {
+			t.Fatal(err)
+		}
+		payload = []byte(fmt.Sprintf(`{"post_id":%q,"author_id":%q}`, remainingPost, bob))
+		if err := feeds.MaterializePost(ctx, payload); err != nil {
+			t.Fatal(err)
+		}
+		posts, err = feedCache.Get(ctx, alice, 0, 10)
+		if err != nil || len(posts) != 0 {
+			t.Fatalf("removed friendship: %+v, %v", posts, err)
+		}
 	}
 }
 

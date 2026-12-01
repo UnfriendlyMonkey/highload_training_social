@@ -82,3 +82,76 @@ func TestFeedCacheKeepsAtMostThousandPosts(t *testing.T) {
 		t.Fatalf("cache returned %d post(s) past its limit", len(extra))
 	}
 }
+
+func TestFeedCacheIncrementalUpdates(t *testing.T) {
+	server := miniredis.RunT(t)
+	c, err := NewFeedCache("redis://" + server.Addr() + "/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+	user := uuid.New()
+	post := postgres.Post{ID: uuid.New(), AuthorID: uuid.New(), Text: "old", CreatedAt: time.Now().UTC()}
+	if err := c.AddIfReady(ctx, user, post); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get(ctx, user, 0, 10); err != ErrFeedNotReady {
+		t.Fatalf("cold cache: %v", err)
+	}
+	if err := c.client.Set(ctx, feedReadyKey(user), "1", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.AddIfReady(ctx, user, post); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get(ctx, user, 0, 10); err != ErrFeedNotReady {
+		t.Fatalf("legacy cache: %v", err)
+	}
+	if exists, err := c.client.Exists(ctx, feedKey(user), feedPostsKey(user)).Result(); err != nil || exists != 0 {
+		t.Fatalf("legacy cache was modified: keys=%d err=%v", exists, err)
+	}
+	if err := c.Rebuild(ctx, user, []postgres.Post{post}); err != nil {
+		t.Fatal(err)
+	}
+	post.Text = "updated"
+	for i := 0; i < 2; i++ {
+		if err := c.AddIfReady(ctx, user, post); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := c.Get(ctx, user, 0, 10)
+	if err != nil || len(got) != 1 || got[0].Text != "updated" {
+		t.Fatalf("posts=%+v err=%v", got, err)
+	}
+}
+
+func TestIncrementalFeedTrimsOldPosts(t *testing.T) {
+	server := miniredis.RunT(t)
+	c, err := NewFeedCache("redis://" + server.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx := context.Background()
+	user := uuid.New()
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	posts := make([]postgres.Post, MaxFeedItems)
+	for i := range posts {
+		posts[i] = postgres.Post{ID: uuid.New(), AuthorID: uuid.New(), CreatedAt: base.Add(time.Duration(i) * time.Microsecond)}
+	}
+	if err := c.Rebuild(ctx, user, posts); err != nil {
+		t.Fatal(err)
+	}
+	newPost := postgres.Post{ID: uuid.New(), AuthorID: uuid.New(), CreatedAt: base.Add(MaxFeedItems * time.Microsecond)}
+	if err := c.AddIfReady(ctx, user, newPost); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Get(ctx, user, MaxFeedItems-1, 2)
+	if err != nil || len(got) != 1 || got[0].ID != posts[1].ID {
+		t.Fatalf("oldest page=%+v err=%v", got, err)
+	}
+	if count, err := c.client.HLen(ctx, feedPostsKey(user)).Result(); err != nil || count != MaxFeedItems {
+		t.Fatalf("index count=%d err=%v", count, err)
+	}
+}
