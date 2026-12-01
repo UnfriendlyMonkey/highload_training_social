@@ -359,15 +359,52 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 		}
 		wsHub := broker.NewNotificationHub(amqpURL)
 		defer wsHub.Close()
-		wsRouter := resource.NewRouter(service.NewUserService(users), service.NewAuthService(users, tokens), service.NewLoadTestService(postgres.NewLoadTestRepo(cluster)), social, tokens, handler.NewFeedWebSocket(wsHub))
+		feedSocial := service.NewSocialService(repo, feeds).WithDialogs(service.NewDialogService(postgres.NewDialogRepo(cluster)))
+		wsRouter := resource.NewRouter(service.NewUserService(users), service.NewAuthService(users, tokens), service.NewLoadTestService(postgres.NewLoadTestRepo(cluster)), feedSocial, tokens, handler.NewFeedWebSocket(wsHub))
 		wsServer := httptest.NewServer(wsRouter)
 		defer wsServer.Close()
 		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http") + "/post/feed/posted"
+		expiredToken, revokedToken := uuid.New(), uuid.New()
+		if _, err := db.ExecContext(ctx, `INSERT INTO auth_tokens (token, user_id, expires_at, is_revoked)
+			VALUES ($1,$3,now()-interval '1 second',false),($2,$3,now()+interval '1 hour',true)`, expiredToken, revokedToken, alice); err != nil {
+			t.Fatal(err)
+		}
+		for _, token := range []string{"invalid", uuid.NewString(), expiredToken.String(), revokedToken.String()} {
+			conn, response, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}}})
+			if conn != nil {
+				conn.CloseNow()
+			}
+			if err == nil || response == nil || response.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("invalid or inactive WebSocket token: response=%v err=%v", response, err)
+			}
+		}
 		ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + aliceToken.String()}}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer ws.CloseNow()
+		var registered dto.RegisterResponse
+		if err := json.Unmarshal([]byte(request("POST", "/user/register", "", `{"first_name":"Carol","second_name":"Test","password":"secret"}`, 200)), &registered); err != nil {
+			t.Fatal(err)
+		}
+		carol, err := uuid.Parse(registered.UserID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var loggedIn dto.LoginResponse
+		loginBody := fmt.Sprintf(`{"id":%q,"password":"secret"}`, carol.String())
+		if err := json.Unmarshal([]byte(request("POST", "/login", "", loginBody, 200)), &loggedIn); err != nil {
+			t.Fatal(err)
+		}
+		carolToken, err := uuid.Parse(loggedIn.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		carolWS, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + carolToken.String()}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer carolWS.CloseNow()
 		var newPost uuid.UUID
 		if err := json.Unmarshal([]byte(request("POST", "/post/create", bobToken.String(), `{"text":"async post"}`, 200)), &newPost); err != nil {
 			t.Fatal(err)
@@ -404,21 +441,17 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 			}
 		}
 		stopped := make(chan struct{})
+		publisherStopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
 			broker.RunConsumer(workerCtx, amqpURL, func(ctx context.Context, payload []byte) error { return feeds.MaterializePost(ctx, payload, notifier) }, func(err error) { t.Logf("consumer: %v", err) })
 		}()
-		defer func() { cancel(); <-stopped }()
+		defer func() { cancel(); <-stopped; <-publisherStopped }()
 		publisher := broker.NewPublisher(amqpURL)
-		for {
-			processed, err := outboxRepo.PublishNext(ctx, publisher.Publish)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !processed {
-				break
-			}
-		}
+		go func() {
+			defer close(publisherStopped)
+			outbox.NewWorker(outboxRepo, publisher).Run(workerCtx, func(err error) { t.Logf("publisher: %v", err) })
+		}()
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			posts, err := feedCache.Get(ctx, alice, 0, 10)
@@ -480,12 +513,60 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			if received.PostID == newPost.String() {
-				if received.PostText != "async post" || received.AuthorUserID != bob.String() {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(body, &fields); err != nil {
+					t.Fatal(err)
+				}
+				if received.PostText != "async post" || received.AuthorUserID != bob.String() || len(fields) != 3 {
 					t.Fatalf("unexpected WebSocket payload: %s", body)
 				}
 				break
 			}
 		}
+		// A non-friend must not get Bob's post. Send a separate targeted event
+		// afterwards to prove Carol's WebSocket remained active.
+		type wsReadResult struct {
+			body []byte
+			err  error
+		}
+		carolRead := make(chan wsReadResult, 1)
+		go func() {
+			readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			_, body, err := carolWS.Read(readCtx)
+			carolRead <- wsReadResult{body, err}
+		}()
+		select {
+		case got := <-carolRead:
+			t.Fatalf("non-friend received event: %s %v", got.body, got.err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		checkPost := dto.PostPosted{PostID: uuid.NewString(), PostText: "connection check", AuthorUserID: alice.String()}
+		if err := notifier.NotifyPost(ctx, carol, checkPost); err != nil {
+			t.Fatal(err)
+		}
+		carolResult := <-carolRead
+		var carolPost dto.PostPosted
+		if carolResult.err != nil || json.Unmarshal(carolResult.body, &carolPost) != nil || carolPost != checkPost {
+			t.Fatalf("non-friend connection check: %s %v", carolResult.body, carolResult.err)
+		}
+		feedRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, wsServer.URL+"/post/feed?offset=0&limit=10", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		feedRequest.Header.Set("Authorization", "Bearer "+aliceToken.String())
+		feedResponse, err := http.DefaultClient.Do(feedRequest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer feedResponse.Body.Close()
+		var feed []dto.PostResponse
+		if err := json.NewDecoder(feedResponse.Body).Decode(&feed); err != nil || feedResponse.StatusCode != http.StatusOK || len(feed) == 0 || feed[0].ID != newPost.String() {
+			t.Fatalf("REST feed after event: status=%d feed=%+v err=%v", feedResponse.StatusCode, feed, err)
+		}
+		cancel()
+		<-stopped
+		<-publisherStopped
 		payload := []byte(fmt.Sprintf(`{"post_id":%q,"author_id":%q}`, newPost, bob))
 		errNotification := errors.New("notification unavailable")
 		failNotifier := notificationFunc(func(_ context.Context, user uuid.UUID, event dto.PostPosted) error {

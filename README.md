@@ -146,6 +146,38 @@ curl -s -X POST http://localhost:3000/login \
 
 **Postman:** импортируйте коллекцию [postman/highload_hw.json](postman/highload_hw.json). Запустите запросы по порядку: Register → Get user → Search users → Login. Переменные `userId` и `token` заполняются автоматически из ответов. Для проверки диалога зарегистрируйте второго пользователя и укажите его ID в `dialogUserId`; `dialogCursor` сохраняется автоматически после первой страницы.
 
+Для ручной проверки онлайн-ленты зарегистрируйте и залогиньте двух пользователей.
+В коллекции укажите ID и токен автора в `friendUserId` и `friendToken`, а ID и
+токен читателя — в `userId` и `token`. Выполните `Follow friend`, подключите
+читателя через `websocat` (пример ниже), затем выполните `Create friend post`.
+В WebSocket должно прийти событие, а запрос `Get friend feed` должен вернуть
+созданный пост. У неподписанного пользователя событие появиться не должно.
+
+### Автоматические интеграционные тесты ленты
+
+Обычный `go test ./...` пропускает тесты, для которых не заданы адреса сервисов.
+Следующие команды выполняются из `backend/` и требуют отдельных тестовых
+PostgreSQL, RabbitMQ и Redis. **Не используйте рабочий RabbitMQ:** тесты
+потребляют сообщения из `feed.jobs`; не запускайте эти команды одновременно
+на одном брокере. Тест PostgreSQL создаёт и удаляет отдельную схему, поэтому
+пользователю БД нужны права на создание схем.
+
+```bash
+TEST_DATABASE_URL='postgres://USER:PASSWORD@HOST:PORT/DB?sslmode=disable' \
+TEST_FEED_AMQP_URL='amqp://USER:PASSWORD@HOST:PORT/' \
+TEST_FEED_REDIS_URL='redis://HOST:PORT/0' \
+go test -race ./internal/integration -run '^TestSocialEndpointsPostgres$' -count=1
+
+TEST_WS_AMQP_URL='amqp://USER:PASSWORD@HOST:PORT/' \
+go test -race ./internal/broker ./internal/integration \
+  -run 'TestNotificationHubReconnect|TestWebSocketDelivery' -count=1
+```
+
+Первый тест проверяет создание поста, фоновую отправку из outbox, обновление
+Redis, получение события другом и отсутствие события у неподписанного
+пользователя. Второй проверяет подписки нескольких соединений на двух
+экземплярах и восстановление после разрыва подключения к брокеру.
+
 ## API
 
 | Метод | Путь | Описание |
