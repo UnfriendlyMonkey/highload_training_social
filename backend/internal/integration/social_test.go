@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/UnfriendlyMonkey/hsn/internal/api/http/dto"
 	"github.com/UnfriendlyMonkey/hsn/internal/api/http/resource"
 	"github.com/UnfriendlyMonkey/hsn/internal/broker"
 	"github.com/UnfriendlyMonkey/hsn/internal/cache"
@@ -358,10 +359,40 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
+		notifier := broker.NewPublisher(amqpURL)
+		conn, err := amqp.Dial(amqpURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		ch, err := conn.Channel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ch.Close()
+		if err := broker.Initialize(amqpURL); err != nil {
+			t.Fatal(err)
+		}
+		aliceQueue, err := ch.QueueDeclare("", false, true, true, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bobQueue, err := ch.QueueDeclare("", false, true, true, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, binding := range []struct {
+			queue string
+			user  uuid.UUID
+		}{{aliceQueue.Name, alice}, {bobQueue.Name, bob}} {
+			if err := ch.QueueBind(binding.queue, binding.user.String(), broker.NotificationsExchange, false, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
-			broker.RunConsumer(workerCtx, amqpURL, feeds.MaterializePost, func(err error) { t.Logf("consumer: %v", err) })
+			broker.RunConsumer(workerCtx, amqpURL, func(ctx context.Context, payload []byte) error { return feeds.MaterializePost(ctx, payload, notifier) }, func(err error) { t.Logf("consumer: %v", err) })
 		}()
 		defer func() { cancel(); <-stopped }()
 		publisher := broker.NewPublisher(amqpURL)
@@ -392,8 +423,49 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 		if err != nil || len(posts) != 0 {
 			t.Fatalf("non-follower feed: %+v, %v", posts, err)
 		}
+		notificationDeadline := time.Now().Add(10 * time.Second)
+		for {
+			message, ok, err := ch.Get(aliceQueue.Name, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !ok {
+				if time.Now().After(notificationDeadline) {
+					t.Fatal("notification not delivered")
+				}
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+			var got dto.PostPosted
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(message.Body, &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(message.Body, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if got.PostID == newPost.String() {
+				if got.PostText != "async post" || got.AuthorUserID != bob.String() || len(fields) != 3 || message.RoutingKey != alice.String() {
+					t.Fatalf("unexpected notification: %s routing=%s", message.Body, message.RoutingKey)
+				}
+				break
+			}
+		}
+		if msg, ok, err := ch.Get(bobQueue.Name, true); err != nil || ok {
+			t.Fatalf("non-follower notification: %+v ok=%v err=%v", msg, ok, err)
+		}
 		payload := []byte(fmt.Sprintf(`{"post_id":%q,"author_id":%q}`, newPost, bob))
-		if err := feeds.MaterializePost(ctx, payload); err != nil {
+		errNotification := errors.New("notification unavailable")
+		failNotifier := notificationFunc(func(_ context.Context, user uuid.UUID, event dto.PostPosted) error {
+			if user != alice || event.PostID != newPost.String() {
+				t.Errorf("unexpected notification: %s %+v", user, event)
+			}
+			return errNotification
+		})
+		if err := feeds.MaterializePost(ctx, payload, failNotifier); !errors.Is(err, errNotification) {
+			t.Fatalf("notification failure was not propagated: %v", err)
+		}
+		if err := feeds.MaterializePost(ctx, payload, notifier); err != nil {
 			t.Fatal(err)
 		}
 		posts, err = feedCache.Get(ctx, alice, 0, 10)
@@ -427,7 +499,7 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 		}
 		racePayload := []byte(fmt.Sprintf(`{"post_id":%q,"author_id":%q}`, racePost, bob))
 		materialized := make(chan error, 1)
-		go func() { materialized <- feeds.MaterializePost(ctx, racePayload) }()
+		go func() { materialized <- feeds.MaterializePost(ctx, racePayload, notifier) }()
 		select {
 		case err := <-materialized:
 			close(releaseFeed)
@@ -457,7 +529,11 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 		if err := feeds.RebuildUser(ctx, alice); err != nil {
 			t.Fatal(err)
 		}
-		if err := feeds.MaterializePost(ctx, payload); err != nil {
+		unexpectedNotification := notificationFunc(func(_ context.Context, user uuid.UUID, event dto.PostPosted) error {
+			t.Errorf("unexpected notification to %s for %+v", user, event)
+			return nil
+		})
+		if err := feeds.MaterializePost(ctx, payload, unexpectedNotification); err != nil {
 			t.Fatal(err)
 		}
 		posts, err = feedCache.Get(ctx, alice, 0, 10)
@@ -475,7 +551,7 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		payload = []byte(fmt.Sprintf(`{"post_id":%q,"author_id":%q}`, remainingPost, bob))
-		if err := feeds.MaterializePost(ctx, payload); err != nil {
+		if err := feeds.MaterializePost(ctx, payload, unexpectedNotification); err != nil {
 			t.Fatal(err)
 		}
 		posts, err = feedCache.Get(ctx, alice, 0, 10)
@@ -486,3 +562,9 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 }
 
 func errorsIsNoRows(err error) bool { return err == sql.ErrNoRows }
+
+type notificationFunc func(context.Context, uuid.UUID, dto.PostPosted) error
+
+func (f notificationFunc) NotifyPost(ctx context.Context, user uuid.UUID, post dto.PostPosted) error {
+	return f(ctx, user, post)
+}

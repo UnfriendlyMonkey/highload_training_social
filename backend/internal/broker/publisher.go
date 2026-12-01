@@ -2,11 +2,14 @@ package broker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"time"
 
+	"github.com/UnfriendlyMonkey/hsn/internal/api/http/dto"
 	"github.com/UnfriendlyMonkey/hsn/internal/outbox"
+	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -20,6 +23,27 @@ func (p *Publisher) Publish(ctx context.Context, event outbox.Event) error {
 	if event.Type != PostCreatedRoutingKey {
 		return fmt.Errorf("unsupported event type %q", event.Type)
 	}
+	return p.publish(ctx, JobsExchange, PostCreatedRoutingKey, true, amqp.Publishing{
+		ContentType: "application/json", DeliveryMode: amqp.Persistent, MessageId: event.ID.String(), Type: event.Type, Body: event.Payload,
+	})
+}
+
+// NotifyPost targets all live queues bound to the recipient. No binding means
+// the user is offline, which is not an error and does not create a backlog.
+func (p *Publisher) NotifyPost(ctx context.Context, recipient uuid.UUID, post dto.PostPosted) error {
+	if recipient == uuid.Nil {
+		return fmt.Errorf("empty notification recipient")
+	}
+	body, err := json.Marshal(post)
+	if err != nil {
+		return fmt.Errorf("encode notification: %w", err)
+	}
+	return p.publish(ctx, NotificationsExchange, recipient.String(), false, amqp.Publishing{
+		ContentType: "application/json", DeliveryMode: amqp.Transient, Type: "post", MessageId: post.PostID, Body: body,
+	})
+}
+
+func (p *Publisher) publish(ctx context.Context, exchange, routingKey string, mandatory bool, message amqp.Publishing) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	conn, err := amqp.DialConfig(p.url, amqp.Config{Dial: func(network, addr string) (net.Conn, error) {
@@ -51,9 +75,7 @@ func (p *Publisher) Publish(ctx context.Context, event outbox.Event) error {
 		return fmt.Errorf("enable confirms: %w", err)
 	}
 	returns := ch.NotifyReturn(make(chan amqp.Return, 1))
-	confirmation, err := ch.PublishWithDeferredConfirmWithContext(ctx, JobsExchange, PostCreatedRoutingKey, true, false, amqp.Publishing{
-		ContentType: "application/json", DeliveryMode: amqp.Persistent, MessageId: event.ID.String(), Type: event.Type, Body: event.Payload,
-	})
+	confirmation, err := ch.PublishWithDeferredConfirmWithContext(ctx, exchange, routingKey, mandatory, false, message)
 	if err != nil {
 		return fmt.Errorf("publish: %w", err)
 	}

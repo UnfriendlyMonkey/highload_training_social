@@ -81,7 +81,10 @@ func main() {
 		})
 	})
 	workers.Go(func() {
-		broker.RunConsumer(workerCtx, cfg.AMQPURL, feedSvc.MaterializePost, func(err error) { log.Printf("feed consumer: %v", err) })
+		notifier := broker.NewPublisher(cfg.AMQPURL)
+		broker.RunConsumer(workerCtx, cfg.AMQPURL, func(ctx context.Context, body []byte) error {
+			return feedSvc.MaterializePost(ctx, body, notifier)
+		}, func(err error) { log.Printf("feed consumer: %v", err) })
 	})
 
 	quit := make(chan os.Signal, 1)

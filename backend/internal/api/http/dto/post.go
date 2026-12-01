@@ -20,6 +20,13 @@ type PostResponse struct {
 	AuthorID string `json:"author_user_id"`
 }
 
+// PostPosted is the payload of the /post/feed/posted event in asyncapi.json.
+type PostPosted struct {
+	PostID       string `json:"postId"`
+	PostText     string `json:"postText"`
+	AuthorUserID string `json:"author_user_id"`
+}
+
 func (r *PostResponse) FromEntity(post postgres.Post) *PostResponse {
 	r.ID = post.ID.String()
 	r.Text = post.Text
