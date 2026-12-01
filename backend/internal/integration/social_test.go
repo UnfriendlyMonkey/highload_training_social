@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/UnfriendlyMonkey/hsn/internal/api/http/dto"
+	"github.com/UnfriendlyMonkey/hsn/internal/api/http/handler"
 	"github.com/UnfriendlyMonkey/hsn/internal/api/http/resource"
 	"github.com/UnfriendlyMonkey/hsn/internal/broker"
 	"github.com/UnfriendlyMonkey/hsn/internal/cache"
@@ -23,6 +25,7 @@ import (
 	"github.com/UnfriendlyMonkey/hsn/internal/service"
 	"github.com/UnfriendlyMonkey/hsn/internal/storage/postgres"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -98,7 +101,7 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 	users := postgres.NewUserRepo(cluster)
 	tokens := postgres.NewTokenRepo(cluster)
 	social := service.NewSocialService(postgres.NewSocialRepo(cluster)).WithDialogs(service.NewDialogService(postgres.NewDialogRepo(cluster)))
-	router := resource.NewRouter(service.NewUserService(users), service.NewAuthService(users, tokens), service.NewLoadTestService(postgres.NewLoadTestRepo(cluster)), social, tokens)
+	router := resource.NewRouter(service.NewUserService(users), service.NewAuthService(users, tokens), service.NewLoadTestService(postgres.NewLoadTestRepo(cluster)), social, tokens, nil)
 	request := func(method, path, token, body string, want int) string {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -354,8 +357,19 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 		if err := feeds.RebuildUser(ctx, bob); err != nil {
 			t.Fatal(err)
 		}
-		newPost, err := repo.CreatePost(ctx, bob, "async post")
+		wsHub := broker.NewNotificationHub(amqpURL)
+		defer wsHub.Close()
+		wsRouter := resource.NewRouter(service.NewUserService(users), service.NewAuthService(users, tokens), service.NewLoadTestService(postgres.NewLoadTestRepo(cluster)), social, tokens, handler.NewFeedWebSocket(wsHub))
+		wsServer := httptest.NewServer(wsRouter)
+		defer wsServer.Close()
+		wsURL := "ws" + strings.TrimPrefix(wsServer.URL, "http") + "/post/feed/posted"
+		ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + aliceToken.String()}}})
 		if err != nil {
+			t.Fatal(err)
+		}
+		defer ws.CloseNow()
+		var newPost uuid.UUID
+		if err := json.Unmarshal([]byte(request("POST", "/post/create", bobToken.String(), `{"text":"async post"}`, 200)), &newPost); err != nil {
 			t.Fatal(err)
 		}
 		workerCtx, cancel := context.WithCancel(ctx)
@@ -453,6 +467,24 @@ func TestSocialEndpointsPostgres(t *testing.T) {
 		}
 		if msg, ok, err := ch.Get(bobQueue.Name, true); err != nil || ok {
 			t.Fatalf("non-follower notification: %+v ok=%v err=%v", msg, ok, err)
+		}
+		wsCtx, cancelWS := context.WithTimeout(ctx, 10*time.Second)
+		defer cancelWS()
+		for {
+			_, body, err := ws.Read(wsCtx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var received dto.PostPosted
+			if err := json.Unmarshal(body, &received); err != nil {
+				t.Fatal(err)
+			}
+			if received.PostID == newPost.String() {
+				if received.PostText != "async post" || received.AuthorUserID != bob.String() {
+					t.Fatalf("unexpected WebSocket payload: %s", body)
+				}
+				break
+			}
 		}
 		payload := []byte(fmt.Sprintf(`{"post_id":%q,"author_id":%q}`, newPost, bob))
 		errNotification := errors.New("notification unavailable")

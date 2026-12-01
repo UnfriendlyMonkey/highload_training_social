@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/UnfriendlyMonkey/hsn/internal/api/http/handler"
 	"github.com/UnfriendlyMonkey/hsn/internal/api/http/resource"
 	"github.com/UnfriendlyMonkey/hsn/internal/broker"
 	"github.com/UnfriendlyMonkey/hsn/internal/cache"
@@ -56,7 +57,9 @@ func main() {
 	feedSvc := service.NewFeedService(socialRepo, feedCache)
 	socialSvc := service.NewSocialService(socialRepo, feedSvc).WithDialogs(service.NewDialogService(dialogRepo))
 
-	r := resource.NewRouter(userSvc, authSvc, loadTestSvc, socialSvc, tokenRepo)
+	hub := broker.NewNotificationHub(cfg.AMQPURL)
+	defer hub.Close()
+	r := resource.NewRouter(userSvc, authSvc, loadTestSvc, socialSvc, tokenRepo, handler.NewFeedWebSocket(hub))
 
 	srv := &http.Server{
 		Addr:    cfg.HTTPAddr,
@@ -90,6 +93,7 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
+	hub.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
