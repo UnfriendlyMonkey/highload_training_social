@@ -115,13 +115,56 @@ func (r *SocialRepo) CreatePost(ctx context.Context, author uuid.UUID, text stri
 	if err = tx.QueryRowContext(ctx, `INSERT INTO posts (author_id, text) VALUES ($1, $2) RETURNING id`, author, text).Scan(&id); err != nil {
 		return uuid.Nil, err
 	}
-	if err = enqueueFollowerRebuilds(ctx, tx, author); err != nil {
+	// Capture the original post even if it is later updated or deleted.
+	if _, err = tx.ExecContext(ctx, `INSERT INTO outbox_events (event_type, payload)
+		SELECT 'post.created', jsonb_build_object(
+			'post_id', id, 'author_id', author_id, 'text', text, 'created_at', created_at)
+		FROM posts WHERE id = $1`, id); err != nil {
 		return uuid.Nil, err
 	}
 	if err = tx.Commit(); err != nil {
 		return uuid.Nil, err
 	}
 	return id, nil
+}
+
+// WithFeedLock serializes rebuilds and incremental updates across processes.
+func (r *SocialRepo) WithFeedLock(ctx context.Context, user uuid.UUID, fn func(*sql.Tx) error) error {
+	tx, err := r.cluster.Master().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text, 1))`, user.String()); err != nil {
+		return err
+	}
+	if err = fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (r *SocialRepo) FollowerPage(ctx context.Context, author, after uuid.UUID, limit int) ([]uuid.UUID, error) {
+	rows, err := r.cluster.Master().QueryContext(ctx, `SELECT user_id FROM friendships WHERE friend_id = $1 AND user_id > $2 ORDER BY user_id LIMIT $3`, author, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var users []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		users = append(users, id)
+	}
+	return users, rows.Err()
+}
+
+func (r *SocialRepo) FollowerPost(ctx context.Context, tx *sql.Tx, user, author, postID uuid.UUID) (Post, error) {
+	var p Post
+	err := tx.QueryRowContext(ctx, `SELECT p.id, p.author_id, p.text, p.created_at FROM posts p JOIN friendships f ON f.friend_id = p.author_id WHERE f.user_id = $1 AND p.author_id = $2 AND p.id = $3`, user, author, postID).Scan(&p.ID, &p.AuthorID, &p.Text, &p.CreatedAt)
+	return p, err
 }
 
 func (r *SocialRepo) UpdatePost(ctx context.Context, author, id uuid.UUID, text string) error {
@@ -169,8 +212,8 @@ func (r *SocialRepo) GetPost(ctx context.Context, id uuid.UUID) (Post, error) {
 	return p, err
 }
 
-func (r *SocialRepo) FeedPosts(ctx context.Context, user uuid.UUID, limit int) ([]Post, error) {
-	rows, err := r.cluster.Master().QueryContext(ctx, `SELECT p.id, p.author_id, p.text, p.created_at
+func (r *SocialRepo) FeedPosts(ctx context.Context, tx *sql.Tx, user uuid.UUID, limit int) ([]Post, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT p.id, p.author_id, p.text, p.created_at
 		FROM friendships f
 		JOIN posts p ON p.author_id = f.friend_id
 		WHERE f.user_id = $1

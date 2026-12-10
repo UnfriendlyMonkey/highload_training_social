@@ -23,6 +23,14 @@
     {
       "key": "dialogCursor",
       "value": ""
+    },
+    {
+      "key": "friendUserId",
+      "value": ""
+    },
+    {
+      "key": "friendToken",
+      "value": ""
     }
   ],
   "item": [
@@ -116,6 +124,34 @@
           "raw": "{\n  \"id\": \"{{userId}}\",\n  \"password\": \"secret\"\n}"
         },
         "url": "{{baseUrl}}/login"
+      }
+    },
+    {
+      "name": "Follow friend",
+      "request": {
+        "method": "PUT",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{baseUrl}}/friend/set/{{friendUserId}}"
+      }
+    },
+    {
+      "name": "Create friend post",
+      "request": {
+        "method": "POST",
+        "header": [
+          {"key": "Authorization", "value": "Bearer {{friendToken}}"},
+          {"key": "Content-Type", "value": "application/json"}
+        ],
+        "body": {"mode": "raw", "raw": "{\"text\":\"Новый пост друга\"}"},
+        "url": "{{baseUrl}}/post/create"
+      }
+    },
+    {
+      "name": "Get friend feed",
+      "request": {
+        "method": "GET",
+        "header": [{"key": "Authorization", "value": "Bearer {{token}}"}],
+        "url": "{{baseUrl}}/post/feed?offset=0&limit=10"
       }
     },
     {

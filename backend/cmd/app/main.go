@@ -6,18 +6,26 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/UnfriendlyMonkey/hsn/internal/api/http/handler"
 	"github.com/UnfriendlyMonkey/hsn/internal/api/http/resource"
+	"github.com/UnfriendlyMonkey/hsn/internal/broker"
 	"github.com/UnfriendlyMonkey/hsn/internal/cache"
 	"github.com/UnfriendlyMonkey/hsn/internal/config"
+	"github.com/UnfriendlyMonkey/hsn/internal/outbox"
 	"github.com/UnfriendlyMonkey/hsn/internal/service"
 	"github.com/UnfriendlyMonkey/hsn/internal/storage/postgres"
 )
 
 func main() {
 	cfg := config.Load()
+
+	if err := broker.Initialize(cfg.AMQPURL); err != nil {
+		log.Fatalf("rabbitmq: %v", err)
+	}
 
 	ctx := context.Background()
 	cluster, err := postgres.NewCluster(ctx, cfg.DatabaseURLMaster, []string{
@@ -49,7 +57,9 @@ func main() {
 	feedSvc := service.NewFeedService(socialRepo, feedCache)
 	socialSvc := service.NewSocialService(socialRepo, feedSvc).WithDialogs(service.NewDialogService(dialogRepo))
 
-	r := resource.NewRouter(userSvc, authSvc, loadTestSvc, socialSvc, tokenRepo)
+	hub := broker.NewNotificationHub(cfg.AMQPURL)
+	defer hub.Close()
+	r := resource.NewRouter(userSvc, authSvc, loadTestSvc, socialSvc, tokenRepo, handler.NewFeedWebSocket(hub))
 
 	srv := &http.Server{
 		Addr:    cfg.HTTPAddr,
@@ -64,20 +74,36 @@ func main() {
 	}()
 	workerCtx, cancelWorker := context.WithCancel(context.Background())
 	defer cancelWorker()
-	go feedSvc.RunRebuilder(workerCtx, func(err error) {
-		log.Printf("feed cache rebuild: %v", err)
+	var workers sync.WaitGroup
+	workers.Go(func() {
+		feedSvc.RunRebuilder(workerCtx, func(err error) { log.Printf("feed cache rebuild: %v", err) })
+	})
+	workers.Go(func() {
+		outbox.NewWorker(postgres.NewOutboxRepo(cluster), broker.NewPublisher(cfg.AMQPURL)).Run(workerCtx, func(err error) {
+			log.Printf("outbox publisher: %v", err)
+		})
+	})
+	workers.Go(func() {
+		notifier := broker.NewPublisher(cfg.AMQPURL)
+		broker.RunConsumer(workerCtx, cfg.AMQPURL, func(ctx context.Context, body []byte) error {
+			return feedSvc.MaterializePost(ctx, body, notifier)
+		}, func(err error) { log.Printf("feed consumer: %v", err) })
 	})
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	cancelWorker()
-
+	hub.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown: %v", err)
+		if err := srv.Close(); err != nil {
+			log.Printf("close server: %v", err)
+		}
 	}
+	cancelWorker()
+	workers.Wait()
 
 	log.Println("server stopped")
 }
